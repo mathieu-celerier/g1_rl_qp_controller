@@ -79,7 +79,20 @@ ObserverPipelines:
       use_forces_from_ft_sensors: false
       simulator_filter_cutoff_hz: 5.0
       residual_gain: 31.4159
-      torque_source_type: CommandedTorque # MotorTorqueMeasurement
+      # Measured motor torques (Encoder observer, torque: jointTorques). CommandedTorque attributes any torque the
+      # motors do not deliver (saturation) to external forces, which feed back into the QP dynamics (hardware run
+      # 2026-11-13: 358 N.m on waist roll within 45 ms). The mc_mujoco validation used CommandedTorque.
+      torque_source_type: MotorTorqueMeasurement
+
+# A joint PD holds the pose measured at start and the policy is paused until "Start policy" is pressed in the GUI
+# (G1RLQPController > Control). The press is refused unless the ExternalForcesObserver estimate (the QP's only ground
+# reaction) has converged. "Hold pose" pauses the policy again. See G1RLQPController::startStartupHold.
+# kp / kd: optional per-joint overrides (joint name -> gain); defaults are MCControlG1's stance gains (mc_unitree2 kp/kd).
+startup_hold:
+  enabled: true
+  wait_for_gui: true     # false: the policy starts by itself once the conditions below are met
+  duration: 0.5          # minimum hold time [s]
+  weight_tolerance: 0.15 # the hold continues until |base external force| is within 15% of m*g
 
 states: {}
 transitions:
@@ -88,5 +101,6 @@ init: G1RLQPController_Initial
 
 policies_root: "@CMAKE_CURRENT_SOURCE_DIR@/policies"
 # Acceleration policies of mjlab_acceleration_policies (policies/<name>/), see README "Acceleration policies".
+# raphael_08_13_21550 (Raphael Barrabes's last policy) is the default for the first hardware tests;
 # arm_wrench_joint_dr_17998 is the deployment candidate; unitree is the original position-PD example.
-default_policy: arm_wrench_joint_dr_17998
+default_policy: raphael_08_13_21550

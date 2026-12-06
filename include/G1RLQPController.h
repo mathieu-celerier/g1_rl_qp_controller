@@ -124,6 +124,22 @@ struct G1RLQPController_DLLAPI G1RLQPController : public mc_control::fsm::Contro
 
   std::pair<sva::PTransformd, Eigen::Vector3d>  createContactAnchor(const mc_rbdyn::Robot & anchorRobot);
 
+  /**
+   * @brief Start-up hold (configuration entry "startup_hold").
+   *
+   * The QP has no contacts: the ground reaction enters its dynamics only through the external torques of the
+   * ExternalForcesObserver, whose estimate starts from zero. While the hold is active the policy does not run and a
+   * joint PD (replacing the QP torques) keeps the pose measured at the start of the hold, so the observer converges
+   * before the QP depends on it. The hold lasts until "Start policy" is pressed in the GUI (or, with
+   * wait_for_gui: false, until the conditions are met). A start is accepted only after `duration` seconds and with
+   * the estimated external force on the floating base within `weight_tolerance` of the robot weight; otherwise it
+   * is refused and the hold continues. The policy then restarts from a fresh observation history.
+   */
+  bool startupHoldActive() const { return holdActive_; }
+  void startStartupHold();
+  /** @brief GUI "Start policy": end the hold at the next control step if the start conditions are met. */
+  void requestPolicyStart();
+
 private:
   mc_rtc::Configuration config_;
 
@@ -150,6 +166,22 @@ private:
   void configureTasksForPolicy();
   bool torqueTaskActive_ = false;
   bool accelerationTaskActive_ = false;
+
+  /** @brief Read "startup_hold" (enabled, duration, weight_tolerance, kp/kd per joint name). */
+  void loadStartupHold();
+  /** @brief Replace the commanded torques by the hold PD; end the hold when its conditions are met. */
+  void applyStartupHold();
+  bool holdEnabled_ = true;
+  bool holdActive_ = false;
+  bool holdNeedsPose_ = true;
+  bool holdWaitForGui_ = true; // the policy starts only on the GUI button
+  bool holdStartRequested_ = false;
+  double holdDuration_ = 0.5; // s, about 15 time constants of the momentum observer at gain 31.4
+  double holdWeightTolerance_ = 0.15; // accepted relative error of the estimated base force against m*g
+  double holdTime_ = 0.0;
+  double holdLastWarning_ = 0.0;
+  double holdForceRatio_ = 0.0;
+  Eigen::VectorXd holdKp_, holdKd_, holdQ_;
 
   /**
    * @brief Simulation-only test inputs, from the optional "sim_test" configuration entry (same format as the

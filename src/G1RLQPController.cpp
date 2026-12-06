@@ -46,6 +46,7 @@ G1RLQPController::G1RLQPController(mc_rbdyn::RobotModulePtr rm,
   torqueJointTask = std::make_shared<mc_tasks::TorqueJointTask>(
       solver(), robot().robotIndex(), 100.0, 1); // TODO(robot): tune stiffness/weight
   initializeRobotBasics();
+  loadStartupHold();
 
   rlRuntime_.setPostureTask(accelerationTask);
   rlRuntime_.configure(config_, *this, torqueJointTask);
@@ -71,6 +72,11 @@ bool G1RLQPController::run()
   updateSimTest();
   bool run = mc_control::fsm::Controller::run(
           mc_solver::FeedbackType::ClosedLoopIntegrateReal);
+  if(holdActive_) // Start-up hold: PD torques, the QP output is not used (see startStartupHold)
+  {
+    applyStartupHold();
+    return true;
+  }
   if(byPassQPControl()) // Run RL without taking the QP into account
   {
     return true;
@@ -82,6 +88,127 @@ void G1RLQPController::reset(const mc_control::ControllerResetData & reset_data)
 {
   mc_control::fsm::Controller::reset(reset_data);
   rlRuntime_.reset(*this);
+  startStartupHold();
+}
+
+namespace
+{
+// Default hold gains: mc_unitree2's G1 kp/kd defaults, the stance gains MCControlG1 uses while waiting on the
+// ground (its kp_wait), so the hold keeps the stance the robot had before Running. Unitree's softer torque gains
+// (kp_torque, ankles 40) let the free-standing robot tip over within 2 s in unitree_mujoco.
+std::pair<double, double> defaultHoldGains(const std::string & joint)
+{
+  auto has = [&joint](const char * s) { return joint.find(s) != std::string::npos; };
+  if(has("hip") || has("knee") || has("ankle") || has("waist")) return {300.0, 3.0};
+  if(has("wrist")) return {40.0, 1.5};
+  return {80.0, 3.0}; // shoulders, elbows
+}
+} // namespace
+
+void G1RLQPController::loadStartupHold()
+{
+  holdKp_.resize(nbActuatedJoints);
+  holdKd_.resize(nbActuatedJoints);
+  holdQ_ = Eigen::VectorXd::Zero(nbActuatedJoints);
+  mc_rtc::Configuration kpCfg, kdCfg;
+  if(config_.has("startup_hold"))
+  {
+    const auto c = config_("startup_hold");
+    c("enabled", holdEnabled_);
+    c("duration", holdDuration_);
+    c("weight_tolerance", holdWeightTolerance_);
+    c("wait_for_gui", holdWaitForGui_);
+    if(c.has("kp")) kpCfg = c("kp");
+    if(c.has("kd")) kdCfg = c("kd");
+  }
+  for(int i = 0; i < nbActuatedJoints; ++i)
+  {
+    const auto & name = jointNames[static_cast<size_t>(i)];
+    const auto [kp, kd] = defaultHoldGains(name);
+    holdKp_(i) = kpCfg.has(name) ? static_cast<double>(kpCfg(name)) : kp;
+    holdKd_(i) = kdCfg.has(name) ? static_cast<double>(kdCfg(name)) : kd;
+  }
+  mc_rtc::log::info("[G1RLQPController] start-up hold: enabled {}, start {}, at least {} s, base force within {}% of "
+                    "the weight",
+                    holdEnabled_, holdWaitForGui_ ? "on the GUI button" : "automatic", holdDuration_,
+                    100.0 * holdWeightTolerance_);
+}
+
+void G1RLQPController::startStartupHold()
+{
+  holdActive_ = holdEnabled_;
+  holdNeedsPose_ = true;
+  holdTime_ = 0.0;
+  holdLastWarning_ = 0.0;
+  holdStartRequested_ = false;
+  if(holdActive_)
+    mc_rtc::log::info("[G1RLQPController] start-up hold: holding the current pose, the policy is paused{}",
+                      holdWaitForGui_ ? " until \"Start policy\" is pressed (G1RLQPController > Control)" : "");
+}
+
+void G1RLQPController::requestPolicyStart()
+{
+  if(!holdActive_)
+  {
+    mc_rtc::log::info("[G1RLQPController] Start policy: the policy is already running");
+    return;
+  }
+  holdStartRequested_ = true;
+}
+
+void G1RLQPController::applyStartupHold()
+{
+  const auto & real = realRobot(robotName_);
+  auto & mbc = robot().mbc();
+  if(holdNeedsPose_)
+  {
+    for(int i = 0; i < nbActuatedJoints; ++i)
+      holdQ_(i) = real.mbc().q[real.jointIndexByName(jointNames[static_cast<size_t>(i)])][0];
+    holdNeedsPose_ = false;
+  }
+  for(int i = 0; i < nbActuatedJoints; ++i)
+  {
+    const auto j = robot().jointIndexByName(jointNames[static_cast<size_t>(i)]);
+    const auto jr = real.jointIndexByName(jointNames[static_cast<size_t>(i)]);
+    const double tau = holdKp_(i) * (holdQ_(i) - real.mbc().q[jr][0]) - holdKd_(i) * real.mbc().alpha[jr][0];
+    mbc.jointTorque[j][0] = std::clamp(tau, robot().tl()[j][0], robot().tu()[j][0]);
+  }
+
+  holdTime_ += timeStep;
+  // Total external force on the floating base (dofs 3-5); at rest it balances the weight, whatever holds the robot
+  const Eigen::VectorXd & tauExt = real.externalTorques();
+  const double weight = real.mass() * 9.81;
+  holdForceRatio_ = tauExt.size() >= 6 ? tauExt.segment<3>(3).norm() / weight : 0.0;
+  const bool ready = holdTime_ >= holdDuration_ && std::abs(holdForceRatio_ - 1.0) <= holdWeightTolerance_;
+  if(holdWaitForGui_)
+  {
+    if(!holdStartRequested_) return;
+    holdStartRequested_ = false; // a refused press is not kept: the policy never starts later on its own
+    if(!ready)
+    {
+      mc_rtc::log::warning("[G1RLQPController] Start policy refused: held {:.2f} s (minimum {} s), estimated base "
+                           "force {:.0f}% of the weight (needs {:.0f}-{:.0f}%), still holding",
+                           holdTime_, holdDuration_, 100.0 * holdForceRatio_, 100.0 * (1.0 - holdWeightTolerance_),
+                           100.0 * (1.0 + holdWeightTolerance_));
+      return;
+    }
+  }
+  else if(!ready)
+  {
+    if(holdTime_ >= holdDuration_ && holdTime_ - holdLastWarning_ >= 1.0)
+    {
+      holdLastWarning_ = holdTime_;
+      mc_rtc::log::warning("[G1RLQPController] start-up hold: estimated base force is {:.0f}% of the weight "
+                           "({:.1f} s), still holding",
+                           100.0 * holdForceRatio_, holdTime_);
+    }
+    return;
+  }
+  holdActive_ = false;
+  rlRuntime_.reset(*this);
+  mc_rtc::log::success("[G1RLQPController] start-up hold done after {:.2f} s (base force {:.0f}% of the weight), "
+                       "policy {} starts",
+                       holdTime_, 100.0 * holdForceRatio_, rlRuntime_.currentPolicyName());
 }
 
 void G1RLQPController::RLuseJoyStickInputs()
@@ -397,6 +524,8 @@ void G1RLQPController::addLog()
 
   // Controller state variables
   logger().addLogEntry("G1RLQPController_useQP", [this]() { return rlRuntime_.useQP(); });
+  logger().addLogEntry("G1RLQPController_startupHold", [this]() { return holdActive_; });
+  logger().addLogEntry("G1RLQPController_startupHoldForceRatio", [this]() { return holdForceRatio_; });
 
   // Log current policy (name and convention)
   logger().addLogEntry("G1RLQPController_currentPolicy", [this]() { return rlRuntime_.currentPolicyName(); });
@@ -445,6 +574,14 @@ void G1RLQPController::addGui()
 
   gui()->addElement(
     {"G1RLQPController", "Control"},
+    mc_rtc::gui::Button("Start policy", [this]() { requestPolicyStart(); }),
+    mc_rtc::gui::Button("Hold pose (pause policy)", [this]() { startStartupHold(); }),
+    mc_rtc::gui::Label("Start-up hold", [this]() {
+      if(!holdActive_) return std::string("Off (policy running)");
+      const bool ready = holdTime_ >= holdDuration_ && std::abs(holdForceRatio_ - 1.0) <= holdWeightTolerance_;
+      return fmt::format("Holding {:.1f} s, base force {:.0f}% of weight: {}", holdTime_, 100.0 * holdForceRatio_,
+                         ready ? "ready, press Start policy" : "not ready");
+    }),
     mc_rtc::gui::Button("Toggle QP Control", [this]() {
       rlRuntime_.setUseQP(!rlRuntime_.useQP());
     }),

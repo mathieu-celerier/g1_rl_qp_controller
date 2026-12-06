@@ -13,6 +13,8 @@ void G1RLQPController_Initial::start(mc_control::fsm::Controller & ctl_)
 bool G1RLQPController_Initial::run(mc_control::fsm::Controller & ctl_)
 {
   auto & ctl = static_cast<G1RLQPController &>(ctl_);
+  // The policy is paused during the start-up hold; the hold resets its history when it ends
+  if(ctl.startupHoldActive()) return false;
   ctl.rlStateRunner.run(ctl);
   ctl.torqueJointTask->setPosTarget(ctl.rlRuntime().q_rl());
   return false;
